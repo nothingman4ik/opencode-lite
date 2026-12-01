@@ -1,25 +1,42 @@
 /**
  * Proxy rotation for the CLI.
  *
- * Replaces `globalThis.fetch` with a wrapper that sends every non-loopback
- * request through a proxy from `OPENCODE_PROXIES` / `OPENCODE_PROXIES_FILE`.
- * The proxy stays sticky until a response carries the free-tier limit marker
- * or the exit stops answering; then it is burned and the next one takes over.
+ * Ported from the PROXY mode of `crates/infinite-core/src/engine/tor_proxy.rs`.
+ * Everything that applies at the HTTP layer is kept 1:1 with the Rust engine:
+ *   - constants (POOL_TARGET 30, POOL_TTL_MS 10m, REFILL_MAX 60, REFILL_DEADLINE_MS 25s,
+ *     BURNED_MAX 200, BURNED_FORGET_MS 24h, REFILL_PARALLEL 40)
+ *   - `pool` of live exits with TTL, filled by `refillPool()` in batches
+ *   - `proxy_works()` probe on https://opencode.ai, 2 s for public lists / 8 s for a custom list
+ *   - `exit_ip()` probe on the Cloudflare trace endpoint (`ip=` field)
+ *   - burn by IP via `proxy_key()`, never by full URL
+ *   - bulk 24 h forget window via `burnedAt`
+ *   - "all custom proxies burned → unburn the whole custom list" recovery
+ *   - three public proxy sources identical to `LISTS` in `engine/mod.rs`
+ *   - limit classification: burn only on IP-tied limits (free/go/chatgpt usage),
+ *     never on rate-limit or workspace budget (changing IP won't move them)
+ *
+ * WARP, Tor, SOCKS bridges and the Mullvad/Windscribe CLI clients stay out
+ * of scope — those spawn processes and bind local listeners; the Lite CLI
+ * only patches `globalThis.fetch`.
  *
  * Imported as the first module of `src/index.ts` so the wrapper is installed
  * before any Effect layer captures `FetchHttpClient.Fetch`.
  *
  * Config
- *   OPENCODE_PROXIES          comma, space or newline separated list
- *   OPENCODE_PROXIES_FILE     one proxy per line, `#` comments — wins over the pool dir
- *   OPENCODE_PROXY_POOL       directory of proxy files (default /var/www/proxy), every
- *                             file is read and the directory is rescanned every 30s
+ *   OPENCODE_PROXIES          inline list (comma, space or newline separated)
+ *   OPENCODE_PROXIES_FILE     one proxy per line, `#` comments — wins over pool dir
+ *   OPENCODE_PROXY_POOL       pool directory (default /var/www/proxy), rescanned on refill
+ *   OPENCODE_PROXY_LISTS      comma-separated public list URLs; defaults to the same
+ *                             three URLs infinite-core uses
+ *   OPENCODE_PROXY_PUBLIC     set to 1 to also fetch public lists when a custom list is set
  *   OPENCODE_PROXY_MODE       sticky (default) | request — request takes a fresh exit per call
  *   OPENCODE_PROXY_TRIES      distinct exits per request (default 3)
- *   OPENCODE_PROXY_TTL_MS     how long a burned exit stays burned (default 24h)
+ *   OPENCODE_PROXY_TTL_MS     burn-window; bulk forget on reaching it (default 24 h)
  *   OPENCODE_PROXY_STATE      state file path (default $XDG_STATE_HOME/opencode/proxy-state.json)
  *   OPENCODE_PROXY_SKIP       extra hosts to send direct, comma separated
  *   OPENCODE_PROXY_QUIET      set to 1 to silence rotation lines on stderr
+ *   OPENCODE_PROXY_PROBE_TARGET  opencode-side probe URL (default https://opencode.ai)
+ *   OPENCODE_PROXY_PROBE_TRACE   exit-IP trace URL (default Cloudflare cdn-cgi/trace)
  *
  * Bun sends a proxy per request: `fetch(url, { proxy })`. That is the whole
  * mechanism; nothing here depends on VPN clients, tunnels or a Rust sidecar.
@@ -29,14 +46,52 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSy
 import { homedir } from "node:os"
 import path from "node:path"
 
-const LIMIT_MARKERS = ["FreeUsageLimitError", "free_usage_limit_exceeded"]
+// --- constants, 1:1 with infinite-core -----------------------------------
+const POOL_TARGET = 30
+const POOL_TTL_MS = 10 * 60_000
+const REFILL_MAX = 60
+const REFILL_DEADLINE_MS = 25_000
+const REFILL_PARALLEL = 40
+const BURNED_MAX = 200
+const BURNED_FORGET_MS = number("OPENCODE_PROXY_TTL_MS", 24 * 60 * 60 * 1000)
+const TRACE = process.env.OPENCODE_PROXY_PROBE_TRACE ?? "https://www.cloudflare.com/cdn-cgi/trace"
+const PROBE_TARGET = process.env.OPENCODE_PROXY_PROBE_TARGET ?? "https://opencode.ai"
+const LISTS = [
+  "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text",
+  "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+  "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+]
 
-const TTL = number("OPENCODE_PROXY_TTL_MS", 24 * 60 * 60 * 1000)
 const TRIES = Math.max(1, number("OPENCODE_PROXY_TRIES", 3))
 const QUIET = process.env.OPENCODE_PROXY_QUIET === "1"
 const REQUEST_MODE = (process.env.OPENCODE_PROXY_MODE ?? "sticky").toLowerCase() === "request"
+const PUBLIC_WITH_CUSTOM = process.env.OPENCODE_PROXY_PUBLIC === "1"
 /** Where the pool lives on a server; read only when the env does not name one. */
 const DEFAULT_POOL_DIR = process.env.OPENCODE_PROXY_POOL ?? "/var/www/proxy"
+
+// --- limit classification ------------------------------------------------
+//
+// Mirrors packages/core/src/session/to-session-error.ts. The classifier
+// decides whether the exit IP is the thing to burn or whether the limit
+// is temporal/workspace-wide (don't burn — same exit would still be fine
+// once the window moves).
+//
+// IP-tied: changing the exit clears the limit immediately.
+const BURN_MARKERS = [
+  "FreeUsageLimitError",
+  "free_usage_limit_exceeded",
+  "GoUsageLimitError",
+  "subscription_sharing_usage_limit_exceeded",
+  "provider.free-limit",
+  "provider.go-limit",
+  "provider.chatgpt-limit",
+]
+// Not IP-tied: a new exit would still refuse.
+const NOBURN_MARKERS = [
+  "BudgetLimitError",
+  "provider.budget-limit",
+  "provider.rate-limit",
+]
 
 const loopback = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"])
 const extraSkip = new Set(
@@ -46,7 +101,15 @@ const extraSkip = new Set(
     .filter(Boolean),
 )
 
-type State = { cursor: number; burned: Record<string, number> }
+type State = {
+  cursor: number
+  /** Bare exit IPs (as returned by proxy_key) that have carried a free limit. */
+  burned: string[]
+  /** Unix ms when the first entry was added to `burned`; triggers the 24 h bulk clear. */
+  burnedAt: number
+  /** Full proxy URL → ts it was added to the live pool. */
+  pool: Record<string, number>
+}
 type Shot = { url: string; init: Record<string, unknown> }
 
 const statePath = () =>
@@ -55,43 +118,171 @@ const statePath = () =>
 
 const original = globalThis.fetch
 
-let pool: string[] | undefined
-let poolAt = 0
-let sticky: string | undefined
 let state: State | undefined
+let sticky: string | undefined
+let customCache: { list: string[]; at: number } | undefined
+let refillGate: Promise<void> | undefined
+
+// --- small helpers -------------------------------------------------------
 
 function number(key: string, fallback: number) {
   const value = Number(process.env[key])
   return Number.isFinite(value) && value > 0 ? value : fallback
 }
 
-/** Proxies are read once: a request storm must not stat the file per call. */
-function proxies(): string[] {
-  // A pool directory can be topped up while the server runs, so it is re-read periodically.
-  if (pool && Date.now() - poolAt < 30_000) return pool
-  const inline = (process.env.OPENCODE_PROXIES ?? "").split(/[,\s]+/)
-  const lines = poolSources().flatMap((file) => {
-    try {
-      return readFileSync(file, "utf8").split(/\r?\n/)
-    } catch {
-      return []
+function note(line: string) {
+  if (QUIET) return
+  process.stderr.write(`\x1b[2m[proxy] ${line}\x1b[0m\n`)
+}
+
+function mask(proxy: string) {
+  try {
+    const url = new URL(proxy)
+    const auth = url.username ? `${url.username}:***@` : ""
+    return `${url.protocol}//${auth}${url.host}`
+  } catch {
+    return "proxy"
+  }
+}
+
+function shuffle<T>(list: T[]): T[] {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[list[i], list[j]] = [list[j]!, list[i]!]
+  }
+  return list
+}
+
+function delay(ms: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms))
+}
+
+function aborted(error: unknown) {
+  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")
+}
+
+function reason(error: unknown) {
+  if (error instanceof Error) return error.message.slice(0, 120)
+  return String(error).slice(0, 120)
+}
+
+// --- parsing: from_colons + normalize_proxy (1:1 with engine/mod.rs) -----
+
+/**
+ * Accepts the `ip:port:user:pass` shape public lists use and rewrites it
+ * as `user:pass@ip:port`. Mirrors `from_colons` in `engine/mod.rs`.
+ */
+function fromColons(text: string): string {
+  const first = text.indexOf(":")
+  if (first < 0) return text
+  const second = text.indexOf(":", first + 1)
+  if (second < 0) return text
+  const third = text.indexOf(":", second + 1)
+  if (third < 0) return text
+  const host = text.slice(0, first)
+  const port = text.slice(first + 1, second)
+  const user = text.slice(second + 1, third)
+  const pass = text.slice(third + 1)
+  if (!host || host.includes("/") || host.includes("@") || /\s/.test(host)) return text
+  if (port.length < 1 || port.length > 5 || !/^\d+$/.test(port)) return text
+  if (!user || /\s/.test(user)) return text
+  if (!pass || /\s/.test(pass)) return text
+  return `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`
+}
+
+function normalizeProxy(value: string): string | undefined {
+  const text = fromColons(value.trim())
+  if (!text) return undefined
+  const schemeMatch = text.match(/^([a-z][a-z0-9+.-]*):\/\//i)
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase()
+    if (scheme !== "http" && scheme !== "https") {
+      // Bun's fetch speaks HTTP CONNECT only: a socks:// entry rejects with
+      // UnsupportedProxyProtocol before a packet leaves the box.
+      if (scheme.startsWith("socks")) note(`skipping ${mask(text)}: Bun fetch needs an http(s) proxy`)
+      return undefined
     }
-  })
-  pool = [...inline, ...lines]
-    .map((entry) => entry.trim())
-    .filter((entry) => entry && !entry.startsWith("#"))
-    .map(normalize)
-    .filter(Boolean)
-    .filter((entry, index, all) => all.indexOf(entry) === index)
-  poolAt = Date.now()
-  if (pool.length) note(`${pool.length} exits in the pool`)
-  return pool
+  }
+  const check = text.endsWith("/") ? text.slice(0, -1) : text
+  const lastColon = check.lastIndexOf(":")
+  if (lastColon < 0) return undefined
+  const portPart = check.slice(lastColon + 1)
+  if (!portPart || portPart.length > 5 || !/^\d+$/.test(portPart)) return undefined
+  const full = schemeMatch ? text : `http://${text}`
+  try {
+    const url = new URL(full)
+    if (!url.hostname) return undefined
+    return full
+  } catch {
+    return undefined
+  }
 }
 
 /**
- * `OPENCODE_PROXIES_FILE` wins. Otherwise every file in the pool directory is a
- * source, so a scheduler can drop more proxies in without a restart.
+ * Extract the burn-key for a proxy URL: the bare IPv4 when present, so one
+ * exit with several auth triples is one burn, same as the Rust engine.
  */
+function proxyKey(proxy: string): string {
+  const schemeIdx = proxy.indexOf("://")
+  const afterScheme = schemeIdx >= 0 ? proxy.slice(schemeIdx + 3) : proxy
+  const atIdx = afterScheme.lastIndexOf("@")
+  const afterAuth = atIdx >= 0 ? afterScheme.slice(atIdx + 1) : afterScheme
+  const host = afterAuth.split(":")[0] ?? ""
+  if (host && /^[\d.]+$/.test(host)) return host
+  return proxy
+}
+
+// --- state persistence ---------------------------------------------------
+
+function load(): State {
+  if (state) {
+    bulkForget(state)
+    return state
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(statePath(), "utf8")) as Partial<State>
+    const migratedBurned: string[] = Array.isArray(parsed.burned)
+      ? (parsed.burned as string[])
+      : // Previous schema was `burned: Record<url, ts>`; migrate URL keys to IP keys.
+        Object.keys((parsed as unknown as { burned?: Record<string, number> }).burned ?? {}).map(proxyKey)
+    state = {
+      cursor: typeof parsed.cursor === "number" ? parsed.cursor : 0,
+      burned: migratedBurned,
+      burnedAt: typeof parsed.burnedAt === "number" ? parsed.burnedAt : migratedBurned.length ? Date.now() : 0,
+      pool: parsed.pool && typeof parsed.pool === "object" ? (parsed.pool as Record<string, number>) : {},
+    }
+  } catch {
+    state = { cursor: 0, burned: [], burnedAt: 0, pool: {} }
+  }
+  bulkForget(state)
+  return state
+}
+
+/** 1:1 with `load_saved` bulk forget: 24 h after `burnedAt` → clear the whole list. */
+function bulkForget(current: State) {
+  if (current.burnedAt > 0 && Date.now() - current.burnedAt > BURNED_FORGET_MS) {
+    current.burned = []
+    current.burnedAt = 0
+    save(current)
+  }
+}
+
+/** Write-then-rename so a killed process never leaves half a JSON file behind. */
+function save(next: State) {
+  state = next
+  const file = statePath()
+  try {
+    mkdirSync(path.dirname(file), { recursive: true })
+    const body = JSON.stringify({ cursor: next.cursor, burned: next.burned, burnedAt: next.burnedAt, pool: next.pool })
+    writeFileSync(`${file}.${process.pid}.tmp`, body)
+    renameSync(`${file}.${process.pid}.tmp`, file)
+  } catch {
+    // A read-only home is not a reason to stop rotating in memory.
+  }
+}
+
+// --- sources: custom list + public lists ---------------------------------
+
 function poolSources(): string[] {
   const explicit = process.env.OPENCODE_PROXIES_FILE
   if (explicit) return [explicit]
@@ -106,97 +297,303 @@ function poolSources(): string[] {
   }
 }
 
-/**
- * Bun's fetch speaks HTTP CONNECT only: `proxy: "socks5://…"` rejects with
- * `UnsupportedProxyProtocol` before a packet leaves the box. SOCKS entries are
- * dropped here with one line, so the pool never silently loses a rotation.
- */
-function normalize(entry: string) {
-  const value = /^[a-z0-9+.-]+:\/\//i.test(entry) ? entry : `http://${entry}`
-  if (/^socks/i.test(value)) {
-    note(`skipping ${mask(value)}: Bun fetch needs an http(s) proxy`)
+function customList(): string[] {
+  if (customCache && Date.now() - customCache.at < 30_000) return customCache.list
+  const inline = (process.env.OPENCODE_PROXIES ?? "").split(/[,\s]+/)
+  const fromFiles = poolSources().flatMap((file) => {
+    try {
+      return readFileSync(file, "utf8").split(/\r?\n/)
+    } catch {
+      return []
+    }
+  })
+  const list = [...inline, ...fromFiles]
+    .map((entry) => entry.trim())
+    .filter((entry) => entry && !entry.startsWith("#"))
+    .map(normalizeProxy)
+    .filter((entry): entry is string => Boolean(entry))
+    .filter((entry, index, all) => all.indexOf(entry) === index)
+  customCache = { list, at: Date.now() }
+  if (list.length) note(`${list.length} custom exits in the pool`)
+  return list
+}
+
+function hasCustomList(): boolean {
+  return customList().length > 0
+}
+
+async function fetchList(url: string): Promise<string> {
+  try {
+    const response = await original(url, { signal: AbortSignal.timeout(10_000) } as RequestInit)
+    if (!response.ok) return ""
+    const text = await response.text()
+    if (!text || text.length > 2_000_000) return ""
+    return text
+  } catch {
     return ""
   }
-  return value
 }
 
-function load(): State {
-  if (state) return state
-  try {
-    const parsed = JSON.parse(readFileSync(statePath(), "utf8")) as Partial<State>
-    state = {
-      cursor: typeof parsed.cursor === "number" ? parsed.cursor : 0,
-      burned: parsed.burned && typeof parsed.burned === "object" ? (parsed.burned as Record<string, number>) : {},
-    }
-  } catch {
-    state = { cursor: 0, burned: {} }
-  }
-  return state
-}
-
-/** Write-then-rename so a killed process never leaves half a JSON file behind. */
-function save(next: State) {
-  state = next
-  const file = statePath()
-  try {
-    mkdirSync(path.dirname(file), { recursive: true })
-    const body = JSON.stringify({ cursor: next.cursor, burned: next.burned })
-    writeFileSync(`${file}.${process.pid}.tmp`, body)
-    renameSync(`${file}.${process.pid}.tmp`, file)
-  } catch {
-    // A read-only home is not a reason to stop rotating in memory.
-  }
-}
-
-function fresh(now: number) {
-  const current = load()
-  const live = proxies().filter((proxy) => {
-    const at = current.burned[proxy]
-    return at === undefined || now - at > TTL
+function hasIpPort(text: string): boolean {
+  return text.split(/\s+/).some((tok) => {
+    const bare = tok.startsWith("http://") ? tok.slice(7) : tok
+    const [a, b] = bare.split(":")
+    if (!a || !b) return false
+    const octets = a.split(".")
+    if (octets.length !== 4) return false
+    if (octets.some((o) => !o || o.length > 3 || !/^\d+$/.test(o))) return false
+    if (b.length < 2 || b.length > 5 || !/^\d+$/.test(b)) return false
+    return true
   })
-  return live
 }
+
+async function anyList(): Promise<string> {
+  const envUrls = (process.env.OPENCODE_PROXY_LISTS ?? "")
+    .split(/[,\s]+/)
+    .filter(Boolean)
+  const sources = envUrls.length ? envUrls : LISTS
+  for (const u of sources) {
+    const text = await fetchList(u)
+    if (text && hasIpPort(text)) return text
+  }
+  return ""
+}
+
+async function freeProxies(): Promise<string[]> {
+  const text = await anyList()
+  if (!text) return []
+  return text
+    .split(/\s+/)
+    .map((l) => (l.startsWith("http://") ? l.slice(7) : l))
+    .filter((l) => {
+      const [a, b] = l.split(":")
+      return Boolean(a && b && /^[\d.]+$/.test(a) && /^\d+$/.test(b))
+    })
+    .map((l) => `http://${l}`)
+}
+
+async function sources(): Promise<string[]> {
+  const own = customList()
+  if (own.length && !PUBLIC_WITH_CUSTOM) return own
+  const free = await freeProxies()
+  if (!own.length) return free
+  // custom first, public after as backup, deduped
+  return [...own, ...free].filter((p, i, a) => a.indexOf(p) === i)
+}
+
+// --- probes: proxy_works (opencode.ai) + exit_ip (cloudflare trace) ------
 
 /**
- * `sticky` keeps one exit per process, so a chat does not hop networks between
- * plain calls. `request` takes a fresh exit for every call, which is what a
- * server running several agents wants: no single address burns first.
- * The cursor survives restarts either way.
+ * HEAD-style probe: a plain reachability check. 2 s for public lists so a
+ * dead proxy is dropped fast; 8 s for a paid custom list to tolerate slow
+ * residential exits. Mirrors `proxy_works` in `engine/tor_proxy.rs`.
  */
-function acquire(): string | undefined {
-  const live = fresh(Date.now())
-  if (!live.length) return undefined
-  if (!REQUEST_MODE && sticky && live.includes(sticky)) return sticky
+async function proxyWorks(proxy: string): Promise<boolean> {
+  const timeoutMs = hasCustomList() ? 8_000 : 2_000
+  try {
+    const response = await original(PROBE_TARGET, {
+      method: "HEAD",
+      proxy: { url: proxy, respectNoProxy: false },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "manual",
+    } as RequestInit)
+    return response.status >= 200 && response.status < 400
+  } catch {
+    return false
+  }
+}
+
+/** Reads the `ip=` field from the Cloudflare trace. If it does not come back,
+ *  the exit is useless even if `proxy_works` said yes, so we drop it. */
+async function exitIp(proxy: string): Promise<string | undefined> {
+  try {
+    const response = await original(TRACE, {
+      proxy: { url: proxy, respectNoProxy: false },
+      signal: AbortSignal.timeout(12_000),
+    } as RequestInit)
+    if (!response.ok) return undefined
+    const text = await response.text()
+    const match = /^ip=(.+)$/m.exec(text)
+    const ip = match?.[1]?.trim()
+    return ip || undefined
+  } catch {
+    return undefined
+  }
+}
+
+// --- pool + burn ---------------------------------------------------------
+
+function poolLive(): string[] {
+  const now = Date.now()
   const current = load()
-  const picked = live[current.cursor % live.length]
-  save({ ...current, cursor: (current.cursor + 1) % live.length })
-  sticky = picked
-  return picked
+  const alive: string[] = []
+  const trimmed: Record<string, number> = {}
+  let changed = false
+  for (const [url, at] of Object.entries(current.pool)) {
+    if (now - at < POOL_TTL_MS) {
+      alive.push(url)
+      trimmed[url] = at
+    } else {
+      changed = true
+    }
+  }
+  if (changed) save({ ...current, pool: trimmed })
+  return alive
+}
+
+function isBurned(key: string): boolean {
+  if (!key) return false
+  return load().burned.includes(key)
 }
 
 function burn(proxy: string, why: string) {
+  const key = proxyKey(proxy)
+  if (!key) return
   const current = load()
-  save({ ...current, burned: { ...current.burned, [proxy]: Date.now() } })
-  if (sticky === proxy) sticky = undefined
-  note(`proxy ${mask(proxy)} burned (${why}), switching exit`)
-}
-
-function mask(proxy: string) {
-  try {
-    const url = new URL(proxy)
-    const auth = url.username ? `${url.username}:***@` : ""
-    return `${url.protocol}//${auth}${url.host}`
-  } catch {
-    return "proxy"
+  const burnedAt = current.burnedAt === 0 ? Date.now() : current.burnedAt
+  const next = current.burned.filter((e) => e !== key)
+  next.push(key)
+  if (next.length > BURNED_MAX) next.splice(0, next.length - BURNED_MAX)
+  // Drop every pool entry that shares this IP, so the next pick does not hand it back.
+  const pool: Record<string, number> = {}
+  for (const [url, at] of Object.entries(current.pool)) {
+    if (proxyKey(url) !== key) pool[url] = at
   }
+  save({ ...current, burned: next, burnedAt, pool })
+  if (sticky && proxyKey(sticky) === key) sticky = undefined
+  note(`${mask(proxy)} burned (${why})`)
 }
 
-function note(line: string) {
-  if (QUIET) return
-  process.stderr.write(`\x1b[2m[proxy] ${line}\x1b[0m\n`)
+/** When every proxy in the user's own list is burned, the user is out of
+ *  exits. Mirrors `pick_proxy`'s opening: drop the burn so the list is usable
+ *  again, and let the next probe decide. */
+function unburnList(list: string[]) {
+  const keys = new Set(list.map(proxyKey))
+  const current = load()
+  const burned = current.burned.filter((ip) => !keys.has(ip))
+  const burnedAt = burned.length === 0 ? 0 : current.burnedAt
+  save({ ...current, burned, burnedAt })
 }
 
-function direct(url: string) {
+// --- refill + pick (1:1 with refill_pool / pick_proxy) -------------------
+
+async function refillPool(): Promise<void> {
+  if (refillGate) return refillGate
+  refillGate = (async () => {
+    const deadline = Date.now() + REFILL_DEADLINE_MS
+    const current = load()
+    const have = new Set(Object.keys(current.pool))
+    const list = (await sources()).filter((p) => !have.has(p) && !isBurned(proxyKey(p)))
+    shuffle(list)
+    const trimmed = list.slice(0, REFILL_MAX)
+    for (let i = 0; i < trimmed.length; i += REFILL_PARALLEL) {
+      if (poolLive().length >= POOL_TARGET || Date.now() >= deadline) break
+      const chunk = trimmed.slice(i, i + REFILL_PARALLEL)
+      const results = await Promise.all(chunk.map(async (p) => ({ p, ok: await proxyWorks(p) })))
+      const cur = load()
+      const pool = { ...cur.pool }
+      let changed = false
+      for (const { p, ok } of results) {
+        if (!ok) continue
+        const ip = proxyKey(p)
+        if (Object.keys(pool).some((e) => proxyKey(e) === ip)) continue
+        pool[p] = Date.now()
+        changed = true
+      }
+      if (changed) save({ ...cur, pool })
+    }
+  })().finally(() => {
+    refillGate = undefined
+  })
+  return refillGate
+}
+
+async function firstWorking(list: string[]): Promise<string | undefined> {
+  if (!list.length) return undefined
+  // Fire them all, resolve with the first `ok`; abort the rest once we have one.
+  return new Promise<string | undefined>((resolve) => {
+    let pending = list.length
+    let settled = false
+    for (const p of list) {
+      void proxyWorks(p).then((ok) => {
+        if (settled) return
+        if (ok) {
+          settled = true
+          resolve(p)
+          return
+        }
+        pending--
+        if (pending === 0 && !settled) {
+          settled = true
+          resolve(undefined)
+        }
+      })
+    }
+  })
+}
+
+async function pickProxy(): Promise<string | undefined> {
+  const own = customList()
+  if (own.length && own.every((p) => isBurned(proxyKey(p)))) {
+    note(`all ${own.length} custom exits burned; unburning the list`)
+    unburnList(own)
+  }
+  const tried = new Set<string>()
+  for (let round = 0; round < 3; round++) {
+    const hot = () => {
+      const live = shuffle(poolLive())
+      return live.find((p) => !tried.has(p) && !isBurned(proxyKey(p)))
+    }
+    let hit = hot()
+    if (!hit) {
+      const fill = refillPool()
+      // Poll the pool every 250 ms while the refill runs, same cadence as Rust.
+      while (!hit) {
+        const done = await Promise.race([
+          fill.then(() => "done" as const),
+          delay(250).then(() => "tick" as const),
+        ])
+        hit = hot()
+        if (hit || done === "done") break
+      }
+      await fill
+      if (!hit) hit = hot()
+    }
+    // Last-ditch: two rounds of sources + first_working (trim 60).
+    for (let i = 0; i < 2 && !hit; i++) {
+      const candidates = (await sources()).filter((p) => !tried.has(p) && !isBurned(proxyKey(p)))
+      shuffle(candidates)
+      hit = await firstWorking(candidates.slice(0, 60))
+    }
+    if (!hit) break
+    const ip = await exitIp(hit)
+    if (!ip) {
+      // Answered on opencode.ai but not on trace: useless.
+      tried.add(hit)
+      const cur = load()
+      if (cur.pool[hit] !== undefined) {
+        const pool = { ...cur.pool }
+        delete pool[hit]
+        save({ ...cur, pool })
+      }
+      continue
+    }
+    note(`using ${mask(hit)} (exit ${ip})`)
+    return hit
+  }
+  return undefined
+}
+
+// --- fetch wrapper -------------------------------------------------------
+
+function havePool(): boolean {
+  if (customList().length) return true
+  if (poolLive().length) return true
+  // Public lists are only reached when requested.
+  return !process.env.OPENCODE_PROXY_DISABLE_PUBLIC
+}
+
+function direct(url: string): boolean {
   let host: string
   try {
     const parsed = new URL(url)
@@ -245,46 +642,72 @@ async function snapshot(input: RequestInfo | URL, init: RequestInit | undefined)
   }
 }
 
-async function limited(response: Response) {
-  if (response.status < 400) return false
+/** Reads the limit class off a response body. "burn" means IP-tied → rotate.
+ *  "noburn" means not IP-tied (rate / workspace budget); same exit still fine.
+ *  Status < 400 short-circuits (streaming SSE bodies often carry limit frames
+ *  mid-stream — that lives in packages/core, not here).
+ */
+async function classifyResponse(response: Response): Promise<"burn" | "noburn" | "none"> {
+  if (response.status < 400) return "none"
   const text = await response
     .clone()
     .text()
     .catch(() => "")
-  return LIMIT_MARKERS.some((marker) => text.includes(marker))
+  if (!text) return "none"
+  if (BURN_MARKERS.some((m) => text.includes(m))) return "burn"
+  if (NOBURN_MARKERS.some((m) => text.includes(m))) return "noburn"
+  return "none"
 }
 
-function aborted(error: unknown) {
-  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")
-}
-
-function reason(error: unknown) {
-  if (error instanceof Error) return error.message.slice(0, 120)
-  return String(error).slice(0, 120)
+async function acquire(): Promise<string | undefined> {
+  if (!REQUEST_MODE && sticky && !isBurned(proxyKey(sticky))) return sticky
+  if (REQUEST_MODE) sticky = undefined
+  // Try hot pool first — same first step as pick_proxy, but cheap.
+  const live = shuffle(poolLive())
+  for (const p of live) {
+    if (!isBurned(proxyKey(p))) {
+      sticky = p
+      return p
+    }
+  }
+  const picked = await pickProxy()
+  if (picked) sticky = picked
+  return picked
 }
 
 async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  if (!proxies().length) return original(input, init)
+  if (!havePool()) return original(input, init)
   // An explicit proxy on the call wins: plugin-provided fetches stay untouched.
   if (init && "proxy" in init && (init as Record<string, unknown>).proxy) return original(input, init)
 
   const shot = await snapshot(input, init)
-  if (!shot || direct(shot.url) || !fresh(Date.now()).length) return original(input, init)
+  if (!shot || direct(shot.url)) return original(input, init)
 
   let last: Response | undefined
   let lastError: unknown
+  const triedThisCall = new Set<string>()
   for (let attempt = 0; attempt < TRIES; attempt++) {
-    const proxy = acquire()
+    const proxy = await acquire()
     if (!proxy) break
+    if (triedThisCall.has(proxy)) {
+      // Force a rotation off the sticky exit for the next attempt.
+      sticky = undefined
+      continue
+    }
+    triedThisCall.add(proxy)
     try {
-      // respectNoProxy: false keeps a stale NO_PROXY=* from silently disabling the pool.
       const response = await original(shot.url, {
         ...shot.init,
         proxy: { url: proxy, respectNoProxy: false },
       } as RequestInit)
-      if (!(await limited(response))) return response
-      burn(proxy, "free limit")
-      last = response
+      const verdict = await classifyResponse(response)
+      if (verdict === "burn") {
+        burn(proxy, "free limit")
+        last = response
+        continue
+      }
+      // noburn: not an IP problem; give the response back as-is.
+      return response
     } catch (error) {
       if (aborted(error)) throw error
       lastError = error
@@ -305,4 +728,9 @@ declare global {
 if (!globalThis.__opencodeProxyRotate) {
   globalThis.__opencodeProxyRotate = true
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => rotated(input, init)) as typeof globalThis.fetch
+  // Warm the pool in the background: the first real call then hits a live exit,
+  // same behaviour as prepare_mode() in infinite-core.
+  if (customList().length === 0) {
+    void refillPool().catch(() => undefined)
+  }
 }

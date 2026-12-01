@@ -19,7 +19,7 @@ jobs:
       CI: "1"
       OPENCODE_TARGET: linux-x64
       OPENCODE_CHANNEL: latest
-      OPENCODE_VERSION: 2.2.5-lite
+      OPENCODE_VERSION: 2.2.6-lite
     steps:
       - uses: actions/checkout@v4
 
@@ -49,23 +49,32 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.5-lite
-          name: opencode-lite v2.2.5
+          tag_name: v2.2.6-lite
+          name: opencode-lite v2.2.6
           body: |
-            `opencode` CLI for linux x64 (glibc) with rotating HTTP proxy exits.
+            `opencode` CLI for linux x64 (glibc) with a rotating HTTP proxy pool and the
+            house guide baked in.
+
+            On first start it writes the global instruction file to
+            `~/.config/opencode/AGENTS.md` (engine loads it into every system prompt).
+            `OPENCODE_JB=0` disables that.
 
             Install:
             ```bash
             curl -L -o /usr/local/bin/opencode \
-              https://github.com/${{ github.repository }}/releases/download/v2.2.5-lite/opencode
+              https://github.com/${{ github.repository }}/releases/download/v2.2.6-lite/opencode
             chmod +x /usr/local/bin/opencode
             ```
 
-            Run:
+            Proxy pool defaults to `/var/www/proxy` (every file, rescanned every 30s):
+
             ```bash
-            OPENCODE_PROXIES_FILE=/etc/opencode/proxies.txt \
+            OPENCODE_PROXY_MODE=request \
             OPENCODE_INFINITE_FREE_RETRY=1 \
-            opencode serve --hostname 127.0.0.1 --port 4096
+            opencode
             ```
+
+            `sticky` keeps one exit per process, `request` takes the next exit per call.
+            Only HTTP/HTTPS proxies work; `socks5://` is skipped by Bun's fetch.
           files: opencode-app/packages/cli/dist/cli-linux-x64/bin/opencode
           fail_on_unmatched_files: true

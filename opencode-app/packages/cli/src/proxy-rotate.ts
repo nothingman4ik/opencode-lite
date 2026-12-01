@@ -11,7 +11,10 @@
  *
  * Config
  *   OPENCODE_PROXIES          comma, space or newline separated list
- *   OPENCODE_PROXIES_FILE     one proxy per line, `#` comments
+ *   OPENCODE_PROXIES_FILE     one proxy per line, `#` comments — wins over the pool dir
+ *   OPENCODE_PROXY_POOL       directory of proxy files (default /var/www/proxy), every
+ *                             file is read and the directory is rescanned every 30s
+ *   OPENCODE_PROXY_MODE       sticky (default) | request — request takes a fresh exit per call
  *   OPENCODE_PROXY_TRIES      distinct exits per request (default 3)
  *   OPENCODE_PROXY_TTL_MS     how long a burned exit stays burned (default 24h)
  *   OPENCODE_PROXY_STATE      state file path (default $XDG_STATE_HOME/opencode/proxy-state.json)
@@ -22,7 +25,7 @@
  * mechanism; nothing here depends on VPN clients, tunnels or a Rust sidecar.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 
@@ -31,6 +34,9 @@ const LIMIT_MARKERS = ["FreeUsageLimitError", "free_usage_limit_exceeded"]
 const TTL = number("OPENCODE_PROXY_TTL_MS", 24 * 60 * 60 * 1000)
 const TRIES = Math.max(1, number("OPENCODE_PROXY_TRIES", 3))
 const QUIET = process.env.OPENCODE_PROXY_QUIET === "1"
+const REQUEST_MODE = (process.env.OPENCODE_PROXY_MODE ?? "sticky").toLowerCase() === "request"
+/** Where the pool lives on a server; read only when the env does not name one. */
+const DEFAULT_POOL_DIR = process.env.OPENCODE_PROXY_POOL ?? "/var/www/proxy"
 
 const loopback = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"])
 const extraSkip = new Set(
@@ -50,6 +56,7 @@ const statePath = () =>
 const original = globalThis.fetch
 
 let pool: string[] | undefined
+let poolAt = 0
 let sticky: string | undefined
 let state: State | undefined
 
@@ -60,17 +67,43 @@ function number(key: string, fallback: number) {
 
 /** Proxies are read once: a request storm must not stat the file per call. */
 function proxies(): string[] {
-  if (pool) return pool
+  // A pool directory can be topped up while the server runs, so it is re-read periodically.
+  if (pool && Date.now() - poolAt < 30_000) return pool
   const inline = (process.env.OPENCODE_PROXIES ?? "").split(/[,\s]+/)
-  const file = process.env.OPENCODE_PROXIES_FILE
-  const lines = file && existsSync(file) ? readFileSync(file, "utf8").split(/\r?\n/) : []
+  const lines = poolSources().flatMap((file) => {
+    try {
+      return readFileSync(file, "utf8").split(/\r?\n/)
+    } catch {
+      return []
+    }
+  })
   pool = [...inline, ...lines]
     .map((entry) => entry.trim())
     .filter((entry) => entry && !entry.startsWith("#"))
     .map(normalize)
     .filter(Boolean)
     .filter((entry, index, all) => all.indexOf(entry) === index)
+  poolAt = Date.now()
+  if (pool.length) note(`${pool.length} exits in the pool`)
   return pool
+}
+
+/**
+ * `OPENCODE_PROXIES_FILE` wins. Otherwise every file in the pool directory is a
+ * source, so a scheduler can drop more proxies in without a restart.
+ */
+function poolSources(): string[] {
+  const explicit = process.env.OPENCODE_PROXIES_FILE
+  if (explicit) return [explicit]
+  try {
+    return readdirSync(DEFAULT_POOL_DIR)
+      .filter((name) => !name.startsWith("."))
+      .map((name) => path.join(DEFAULT_POOL_DIR, name))
+      .filter((file) => statSync(file).isFile())
+      .toSorted()
+  } catch {
+    return []
+  }
 }
 
 /**
@@ -125,18 +158,20 @@ function fresh(now: number) {
 }
 
 /**
- * Sticky per process: one exit keeps serving until it is burned, so a chat does
- * not hop networks between plain calls. The cursor survives restarts, so the
- * next `opencode run` starts on the exit the last one ended on.
+ * `sticky` keeps one exit per process, so a chat does not hop networks between
+ * plain calls. `request` takes a fresh exit for every call, which is what a
+ * server running several agents wants: no single address burns first.
+ * The cursor survives restarts either way.
  */
 function acquire(): string | undefined {
   const live = fresh(Date.now())
   if (!live.length) return undefined
-  if (sticky && live.includes(sticky)) return sticky
+  if (!REQUEST_MODE && sticky && live.includes(sticky)) return sticky
   const current = load()
-  sticky = live[current.cursor % live.length]
+  const picked = live[current.cursor % live.length]
   save({ ...current, cursor: (current.cursor + 1) % live.length })
-  return sticky
+  sticky = picked
+  return picked
 }
 
 function burn(proxy: string, why: string) {

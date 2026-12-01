@@ -1,0 +1,71 @@
+name: build-linux
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HUSKY: "0"
+      CI: "1"
+      OPENCODE_TARGET: linux-x64
+      OPENCODE_CHANNEL: latest
+      OPENCODE_VERSION: 2.2.5-lite
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache bun
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('opencode-app/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install
+        working-directory: opencode-app
+        run: bun install --no-summary
+
+      - name: Build CLI
+        working-directory: opencode-app/packages/cli
+        run: bun run script/build.ts --skip-web-ui --skip-install
+
+      - name: Report
+        working-directory: opencode-app/packages/cli
+        run: ls -la dist/cli-linux-x64/bin/
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.2.5-lite
+          name: opencode-lite v2.2.5
+          body: |
+            `opencode` CLI for linux x64 (glibc) with rotating HTTP proxy exits.
+
+            Install:
+            ```bash
+            curl -L -o /usr/local/bin/opencode \
+              https://github.com/${{ github.repository }}/releases/download/v2.2.5-lite/opencode
+            chmod +x /usr/local/bin/opencode
+            ```
+
+            Run:
+            ```bash
+            OPENCODE_PROXIES_FILE=/etc/opencode/proxies.txt \
+            OPENCODE_INFINITE_FREE_RETRY=1 \
+            opencode serve --hostname 127.0.0.1 --port 4096
+            ```
+          files: opencode-app/packages/cli/dist/cli-linux-x64/bin/opencode
+          fail_on_unmatched_files: true

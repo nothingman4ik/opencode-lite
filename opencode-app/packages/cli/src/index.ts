@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 
+// Must stay the first import: it replaces globalThis.fetch before any layer captures it.
+import "./proxy-rotate"
 import { ensurePluginRuntime } from "@opencode/plugin/runtime"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Cause, Effect } from "effect"

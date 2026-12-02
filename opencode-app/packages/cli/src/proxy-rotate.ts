@@ -108,6 +108,16 @@ const PROBE_TIMEOUT_MS = number("OPENCODE_PROXY_PROBE_TIMEOUT_MS", 60_000)
 const PROBE_ROUNDS = Math.max(1, number("OPENCODE_PROXY_PROBE_ROUNDS", 5))
 const PROBE_PROMPT = "Reply with exactly the word: pong"
 
+// --- mid-stream limit sniffer (watch.rs SSE detection, one-shot equivalent) --
+// The desktop catches a free limit on the sidecar's `/api/event` stream
+// (`session.step.failed` / `session.error` with `error.type == provider.free-limit`,
+// see watch.rs). A one-shot `opencode run` has no sidecar, but the provider's own
+// streamed HTTP response passes through this wrapper carrying the same markers
+// (FreeUsageLimitError etc.) at status 200 — which `classifyResponse` never reads.
+// Sniffing that stream and burning the exit is the one-shot equivalent of the
+// desktop watcher's background swap, so the next run rotates off the dead exit.
+const SNIFF_ENABLED = process.env.OPENCODE_PROXY_SNIFF !== "0"
+
 // --- "Reset Limit" port (engine/mod.rs `archive_auth` + `restore_session`) ---
 // When no credential is attached, `packages/core/src/plugin/provider/opencode.ts`
 // flips the OpenCode provider to `apiKey: "public"` — the anonymous free tier,
@@ -715,6 +725,42 @@ async function classifyResponse(response: Response): Promise<"burn" | "noburn" |
   return "none"
 }
 
+/**
+ * Wraps a streamed response so its body is scanned for a mid-stream free-limit
+ * frame. The bytes flow to opencode untouched; on a marker the exit is burned
+ * once (fire-and-forget), so the next request/run rotates off it — the one-shot
+ * equivalent of watch.rs's `swap()` on the sidecar event stream. Status-200 SSE
+ * limits are invisible to `classifyResponse`, which is why this exists.
+ */
+function sniffStream(response: Response, proxy: string): Response {
+  if (!SNIFF_ENABLED || !response.body) return response
+  const type = response.headers.get("content-type") ?? ""
+  // Only text / event-stream / json bodies carry limit frames; skip binary.
+  if (type && !/event-stream|json|text|plain/i.test(type)) return response
+  let tail = ""
+  let hit = false
+  const decoder = new TextDecoder()
+  const scan = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk)
+      if (hit) return
+      const text = tail + decoder.decode(chunk, { stream: true })
+      if (BURN_MARKERS.some((m) => text.includes(m))) {
+        hit = true
+        burn(proxy, "free limit (stream)")
+        return
+      }
+      // Keep a short tail so a marker split across two chunks is still seen.
+      tail = text.length > 256 ? text.slice(-256) : text
+    },
+  })
+  return new Response(response.body.pipeThrough(scan), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  })
+}
+
 async function acquire(): Promise<string | undefined> {
   if (!REQUEST_MODE && sticky && !isBurned(proxyKey(sticky))) return sticky
   if (REQUEST_MODE) sticky = undefined
@@ -947,7 +993,7 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
                 proxy: { url: confirmed, respectNoProxy: false },
               } as RequestInit)
               const retriedVerdict = await classifyResponse(retried)
-              if (retriedVerdict !== "burn") return retried
+              if (retriedVerdict !== "burn") return sniffStream(retried, confirmed)
               // Probe said ok but the real request still hit the limit — rare
               // race (model mismatch, short window), burn and let the outer
               // loop pick again.
@@ -975,7 +1021,7 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
                   proxy: { url: anonExit, respectNoProxy: false },
                 } as RequestInit)
                 const anonVerdict = await classifyResponse(anon)
-                if (anonVerdict !== "burn") return anon
+                if (anonVerdict !== "burn") return sniffStream(anon, anonExit)
                 burn(anonExit, "post-archive still burned")
                 last = anon
               } catch (error) {
@@ -988,8 +1034,10 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
         }
         continue
       }
-      // noburn: not an IP problem; give the response back as-is.
-      return response
+      // noburn / none: not a 4xx limit. Still sniff the stream — a status-200
+      // SSE body can carry a mid-stream free-limit frame that burns the exit
+      // for the next run.
+      return sniffStream(response, proxy)
     } catch (error) {
       if (aborted(error)) throw error
       lastError = error

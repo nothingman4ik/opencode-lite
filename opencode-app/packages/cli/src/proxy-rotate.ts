@@ -37,13 +37,35 @@
  *   OPENCODE_PROXY_QUIET      set to 1 to silence rotation lines on stderr
  *   OPENCODE_PROXY_PROBE_TARGET  opencode-side probe URL (default https://opencode.ai)
  *   OPENCODE_PROXY_PROBE_TRACE   exit-IP trace URL (default Cloudflare cdn-cgi/trace)
+ *   OPENCODE_PROXY_PROBE         "0" disables the account-level spawn probe below
+ *   OPENCODE_PROXY_PROBE_MODEL   model used by the account-level probe
+ *                                (default opencode/deepseek-v4.1-flash-free)
+ *   OPENCODE_PROXY_PROBE_TIMEOUT_MS  per-probe spawn timeout (default 60 000)
+ *   OPENCODE_PROXY_PROBE_ROUNDS  how many fresh exits to probe before giving up
+ *                                (default 5)
+ *   OPENCODE_PROXY_PROBE_DISABLE internal recursion guard; set by a spawned
+ *                                probe child so it does not probe its own probe.
  *
  * Bun sends a proxy per request: `fetch(url, { proxy })`. That is the whole
  * mechanism; nothing here depends on VPN clients, tunnels or a Rust sidecar.
+ *
+ * Account-level probe (ported from engine/probe.rs `probe_cli` + `hunt_chain`)
+ * -------------------------------------------------------------------------
+ * The rotator alone covers IP-tied free-tier limits. Account-tied limits
+ * (same OpenCode Zen auth on a new IP still refusing) look identical to
+ * IP-tied ones from inside a single `fetch` wrapper, so after a burn we
+ * spawn the host CLI on a fresh exit, archived and standalone (`opencode run
+ * --standalone --archived -m <model> "pong"`), and read its stdout: "pong"
+ * means the new exit+account pair still has free messages, "free usage
+ * limit" means this exit is also account-exhausted, anything else means a
+ * transport/config failure. Mirrors `probe_cli` in `crates/infinite-core/
+ * src/engine/probe.rs`. The probe child inherits `OPENCODE_PROXY_PROBE_DISABLE=1`
+ * so it never recurses into its own probe loop.
  */
 
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { spawn } from "node:child_process"
+import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 
 // --- constants, 1:1 with infinite-core -----------------------------------
@@ -68,6 +90,13 @@ const REQUEST_MODE = (process.env.OPENCODE_PROXY_MODE ?? "sticky").toLowerCase()
 const PUBLIC_WITH_CUSTOM = process.env.OPENCODE_PROXY_PUBLIC === "1"
 /** Where the pool lives on a server; read only when the env does not name one. */
 const DEFAULT_POOL_DIR = process.env.OPENCODE_PROXY_POOL ?? "/var/www/proxy"
+
+// --- account-level probe (engine/probe.rs `probe_cli`) -------------------
+const PROBE_ENABLED = process.env.OPENCODE_PROXY_PROBE !== "0" && process.env.OPENCODE_PROXY_PROBE_DISABLE !== "1"
+const PROBE_MODEL = process.env.OPENCODE_PROXY_PROBE_MODEL ?? "opencode/deepseek-v4.1-flash-free"
+const PROBE_TIMEOUT_MS = number("OPENCODE_PROXY_PROBE_TIMEOUT_MS", 60_000)
+const PROBE_ROUNDS = Math.max(1, number("OPENCODE_PROXY_PROBE_ROUNDS", 5))
+const PROBE_PROMPT = "Reply with exactly the word: pong"
 
 // --- limit classification ------------------------------------------------
 //
@@ -675,6 +704,110 @@ async function acquire(): Promise<string | undefined> {
   return picked
 }
 
+/**
+ * Spawns `opencode run --standalone --archived -m <model> "pong"` through a
+ * single given exit and reads the child's stdout. Mirrors `probe_cli` in
+ * `engine/probe.rs`. Returns:
+ *   "ok"     — child printed "pong" on this exit; account has free messages.
+ *   "limit"  — stdout/stderr carries a free-usage / rate-limit phrase.
+ *   "failed" — transport, timeout, missing binary, or anything else.
+ *
+ * The child inherits `OPENCODE_PROXY_PROBE_DISABLE=1` so it cannot start its
+ * own probe loop. `OPENCODE_PROXIES=<proxy>` forces its rotator to use only
+ * the exit we want tested; `OPENCODE_PROXY_TRIES=1` keeps it honest.
+ */
+async function probeExit(proxy: string): Promise<"ok" | "limit" | "failed"> {
+  const binary = process.argv[0]
+  if (!binary) return "failed"
+  const stateFile = path.join(tmpdir(), `opencode-probe-${process.pid}-${Date.now()}.json`)
+  const env = {
+    ...process.env,
+    OPENCODE_PROXIES: proxy,
+    OPENCODE_PROXY_TRIES: "1",
+    OPENCODE_PROXY_QUIET: "1",
+    OPENCODE_PROXY_PROBE_DISABLE: "1",
+    OPENCODE_INFINITE_FREE_RETRY: "0",
+    OPENCODE_PROXY_STATE: stateFile,
+    OPENCODE_PROXIES_FILE: "",
+    OPENCODE_PROXY_POOL: "",
+    OPENCODE_PROXY_LISTS: "",
+  }
+  return new Promise<"ok" | "limit" | "failed">((resolve) => {
+    const child = spawn(
+      binary,
+      ["run", "--standalone", "--archived", "-m", PROBE_MODEL, PROBE_PROMPT],
+      { env, stdio: ["ignore", "pipe", "pipe"] },
+    )
+    let stdout = ""
+    let stderr = ""
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL")
+      resolve("failed")
+    }, PROBE_TIMEOUT_MS)
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8")
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8")
+    })
+    child.on("error", () => {
+      clearTimeout(timer)
+      resolve("failed")
+    })
+    child.on("close", () => {
+      clearTimeout(timer)
+      // Clean up the probe's isolated state file, best-effort.
+      try {
+        unlinkSync(stateFile)
+      } catch {}
+      const combined = `${stdout}\n${stderr}`.toLowerCase()
+      if (combined.includes("pong")) return resolve("ok")
+      if (
+        combined.includes("free usage limit") ||
+        combined.includes("free_usage_limit") ||
+        combined.includes("rate limit") ||
+        combined.includes("too many requests")
+      ) {
+        return resolve("limit")
+      }
+      resolve("failed")
+    })
+  })
+}
+
+/**
+ * After a burn, try up to PROBE_ROUNDS fresh exits with the account-level
+ * probe. First exit that comes back "ok" becomes sticky and is returned
+ * for the caller to retry the real request through. Mirrors the inner loop
+ * of `hunt_chain` in `engine/probe.rs` but for the PROXY mode only.
+ */
+async function huntExit(): Promise<string | undefined> {
+  const tried = new Set<string>()
+  for (let round = 0; round < PROBE_ROUNDS; round++) {
+    const candidate = await pickProxy()
+    if (!candidate) return undefined
+    if (tried.has(candidate)) {
+      sticky = undefined
+      continue
+    }
+    tried.add(candidate)
+    note(`probing ${mask(candidate)} on a disposable session…`)
+    const outcome = await probeExit(candidate)
+    if (outcome === "ok") {
+      note(`${mask(candidate)} answers; retrying original request`)
+      sticky = candidate
+      return candidate
+    }
+    if (outcome === "limit") {
+      burn(candidate, "probe limit")
+      continue
+    }
+    // "failed": transport/config, not IP/account. Don't burn, just skip.
+    note(`${mask(candidate)} probe failed (not a limit); skipping`)
+  }
+  return undefined
+}
+
 async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   if (!havePool()) return original(input, init)
   // An explicit proxy on the call wins: plugin-provided fetches stay untouched.
@@ -704,6 +837,35 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
       if (verdict === "burn") {
         burn(proxy, "free limit")
         last = response
+        // Account-level probe: a fresh exit that passes the disposable-session
+        // ping is proof the account still has messages on that pair; a burn
+        // retry without that proof will just burn the next exit for nothing.
+        if (PROBE_ENABLED) {
+          const confirmed = await huntExit()
+          if (confirmed) {
+            try {
+              const retried = await original(shot.url, {
+                ...shot.init,
+                proxy: { url: confirmed, respectNoProxy: false },
+              } as RequestInit)
+              const retriedVerdict = await classifyResponse(retried)
+              if (retriedVerdict !== "burn") return retried
+              // Probe said ok but the real request still hit the limit — rare
+              // race (model mismatch, short window), burn and let the outer
+              // loop pick again.
+              burn(confirmed, "probe-ok but real burned")
+              last = retried
+              continue
+            } catch (error) {
+              if (aborted(error)) throw error
+              lastError = error
+              burn(confirmed, reason(error))
+              continue
+            }
+          }
+          // No exit confirmed — probably account-exhausted on every reachable
+          // IP. Fall through so the outer retry at least reports the limit.
+        }
         continue
       }
       // noburn: not an IP problem; give the response back as-is.

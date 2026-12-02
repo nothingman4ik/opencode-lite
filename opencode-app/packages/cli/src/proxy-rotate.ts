@@ -75,6 +75,7 @@
 
 import { spawn } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { connect as tcpConnect, createServer as createNetServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 
@@ -117,6 +118,17 @@ const PROBE_PROMPT = "Reply with exactly the word: pong"
 // Sniffing that stream and burning the exit is the one-shot equivalent of the
 // desktop watcher's background swap, so the next run rotates off the dead exit.
 const SNIFF_ENABLED = process.env.OPENCODE_PROXY_SNIFF !== "0"
+
+// --- local proxy gate (port of proxyGate/proxy_env in infinite.ts) -----------
+// The real routing mechanism from infinite-core. opencode's model inference does
+// NOT go through globalThis.fetch (the AI executor captures its own fetch via
+// Effect's FetchHttpClient), so a fetch monkeypatch never sees it. infinite-core
+// instead points HTTP_PROXY/HTTPS_PROXY at a local CONNECT-forwarding gate and
+// lets the runtime's own proxy support route every request — inference included.
+// This gate forwards each CONNECT to a rotating upstream picked from the pool,
+// injecting Proxy-Authorization, exactly like proxyGate() + withProxyAuth().
+const GATE_ENABLED = process.env.OPENCODE_PROXY_GATE !== "0"
+const GATE_PORT = number("OPENCODE_PROXY_GATE_PORT", 18120)
 
 // --- "Reset Limit" port (engine/mod.rs `archive_auth` + `restore_session`) ---
 // When no credential is attached, `packages/core/src/plugin/provider/opencode.ts`
@@ -1050,6 +1062,117 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
   return original(input, init)
 }
 
+// --- gate internals (1:1 with proxyGate + withProxyAuth in infinite.ts) ------
+
+/** Injects Proxy-Authorization into the CONNECT head for an authenticated
+ *  upstream. Port of `withProxyAuth`. */
+function withProxyAuth(head: Buffer, url: URL): Buffer {
+  if (!url.username) return head
+  const text = head.toString("latin1")
+  const end = text.indexOf("\r\n\r\n")
+  if (end < 0) return head
+  const login = Buffer.from(
+    `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`,
+  ).toString("base64")
+  return Buffer.concat([
+    Buffer.from(`${text.slice(0, end)}\r\nProxy-Authorization: Basic ${login}`, "latin1"),
+    head.subarray(Buffer.byteLength(text.slice(0, end), "latin1")),
+  ])
+}
+
+/** The upstream the gate forwards the next CONNECT to. Round-robins over live,
+ *  non-burned exits so every request leaves on a different IP (request mode),
+ *  which is what spreads a per-IP free-tier cap across the whole pool. Prefers
+ *  the user's own list; falls back to the probed public pool. */
+function gateUpstream(): string | undefined {
+  const own = customList()
+  const base = own.length ? own : poolLive()
+  const live = base.filter((p) => !isBurned(proxyKey(p)))
+  const choices = live.length ? live : base
+  if (!choices.length) {
+    void refillPool().catch(() => undefined)
+    return undefined
+  }
+  const current = load()
+  const picked = choices[current.cursor % choices.length]
+  save({ ...current, cursor: (current.cursor + 1) % choices.length })
+  return picked
+}
+
+const gates = new Set<number>()
+/** Port of `proxyGate` in infinite.ts: a local CONNECT forwarder. HTTP_PROXY
+ *  points here; each client CONNECT is relayed to a rotating upstream, retrying
+ *  other upstreams for up to 75 s if one will not answer or replies 5xx. */
+function startGate(listen: number) {
+  if (gates.has(listen)) return
+  gates.add(listen)
+  createNetServer((client) => {
+    client.on("error", () => client.destroy())
+    client.once("data", (head) => {
+      client.pause()
+      const until = Date.now() + 75_000
+      const attempt = () => {
+        if (client.destroyed) return
+        const upstream = gateUpstream()
+        const url = upstream ? URL.parse(upstream) : null
+        if (!url?.port) {
+          if (Date.now() < until) setTimeout(attempt, 400)
+          else client.destroy()
+          return
+        }
+        const up = tcpConnect(Number(url.port), url.hostname)
+        let passed = false
+        const retry = () => {
+          if (passed) return
+          passed = true
+          up.destroy()
+          if (upstream) burn(upstream, "gate upstream dead")
+          if (Date.now() < until) setTimeout(attempt, 400)
+          else client.destroy()
+        }
+        up.once("error", retry)
+        up.once("close", retry)
+        up.once("connect", () => {
+          up.write(withProxyAuth(head, url))
+          up.once("data", (reply: Buffer) => {
+            if (/^HTTP\/1\.\d 5/.test(reply.toString("latin1", 0, 12))) {
+              if (upstream) burn(upstream, "gate 5xx")
+              return retry()
+            }
+            passed = true
+            up.removeListener("error", retry)
+            up.removeListener("close", retry)
+            up.on("error", () => client.destroy())
+            client.write(reply)
+            client.pipe(up)
+            up.pipe(client)
+          })
+        })
+      }
+      attempt()
+    })
+  })
+    .on("error", () => undefined)
+    .listen(listen, "127.0.0.1")
+  note(`gate on 127.0.0.1:${listen} → rotating ${customList().length || "public"} exits`)
+}
+
+/** Point the runtime's own proxy env at the gate. Port of `proxy_env()`. Set
+ *  before opencode's HTTP client initializes (this module is index.ts's first
+ *  import), so inference, config and every other request route through it. */
+function installGateEnv() {
+  const gate = `http://127.0.0.1:${GATE_PORT}`
+  process.env.HTTP_PROXY = gate
+  process.env.HTTPS_PROXY = gate
+  process.env.http_proxy = gate
+  process.env.https_proxy = gate
+  const skip = "127.0.0.1,localhost,::1"
+  // The gate itself, the standalone server and the probe children live on
+  // loopback — they must not loop back through the gate.
+  process.env.NO_PROXY = skip
+  process.env.no_proxy = skip
+}
+
 declare global {
   // eslint-disable-next-line no-var
   var __opencodeProxyRotate: boolean | undefined
@@ -1057,12 +1180,21 @@ declare global {
 
 if (!globalThis.__opencodeProxyRotate) {
   globalThis.__opencodeProxyRotate = true
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => rotated(input, init)) as typeof globalThis.fetch
-  // Warm the pool in the background: the first real call then hits a live exit,
-  // same behaviour as prepare_mode() in infinite-core.
-  if (customList().length === 0) {
-    void refillPool().catch(() => undefined)
+
+  // Route via the local gate + HTTP_PROXY (the infinite-core mechanism), not a
+  // globalThis.fetch monkeypatch: opencode's inference uses a fetch the AI
+  // executor captured itself, so a patched global is never consulted for the
+  // request that actually matters. A probe child (OPENCODE_PROXY_PROBE_DISABLE)
+  // and a gate already bound by the parent are skipped.
+  const isChild = process.env.OPENCODE_PROXY_PROBE_DISABLE === "1"
+  if (GATE_ENABLED && !isChild && havePool()) {
+    startGate(GATE_PORT)
+    installGateEnv()
+    // Warm the public pool so the gate has verified exits; a custom list needs
+    // no warming (it is used as-is), same as prepare_mode() in infinite-core.
+    if (customList().length === 0) void refillPool().catch(() => undefined)
   }
+
   // Manual "Reset Limit" / "Restore Session" entry points for the one-shot CLI.
   // The desktop exposes these as IPC handlers behind the bottom-bar buttons;
   // here they are two env flags because `opencode run` has no persistent UI.

@@ -45,6 +45,16 @@
  *                                (default 5)
  *   OPENCODE_PROXY_PROBE_DISABLE internal recursion guard; set by a spawned
  *                                probe child so it does not probe its own probe.
+ *   OPENCODE_INFINITE_AUTO_RESET "1" to auto-archive auth.json when every
+ *                                probe round comes back `limit` (the account
+ *                                is exhausted on every reachable exit).
+ *                                Mirrors the desktop "Reset Limit" button.
+ *   OPENCODE_INFINITE_AUTH_FILE  override for the auth.json path
+ *                                (default $XDG_DATA_HOME/opencode/auth.json)
+ *   OPENCODE_INFINITE_BACKUP_DIR override for the archive directory
+ *                                (default $XDG_STATE_HOME/opencode/backup/auth)
+ *   OPENCODE_INFINITE_KEEP_BACKUPS  how many archived auth.json copies to keep
+ *                                    (default 5, matches desktop `KEEP_BACKUPS`)
  *
  * Bun sends a proxy per request: `fetch(url, { proxy })`. That is the whole
  * mechanism; nothing here depends on VPN clients, tunnels or a Rust sidecar.
@@ -64,7 +74,7 @@
  */
 
 import { spawn } from "node:child_process"
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 
@@ -97,6 +107,23 @@ const PROBE_MODEL = process.env.OPENCODE_PROXY_PROBE_MODEL ?? "opencode/deepseek
 const PROBE_TIMEOUT_MS = number("OPENCODE_PROXY_PROBE_TIMEOUT_MS", 60_000)
 const PROBE_ROUNDS = Math.max(1, number("OPENCODE_PROXY_PROBE_ROUNDS", 5))
 const PROBE_PROMPT = "Reply with exactly the word: pong"
+
+// --- "Reset Limit" port (engine/mod.rs `archive_auth` + `restore_session`) ---
+// When no credential is attached, `packages/core/src/plugin/provider/opencode.ts`
+// flips the OpenCode provider to `apiKey: "public"` — the anonymous free tier,
+// which is rate-limited by IP instead of by account. Archiving auth.json is
+// how the desktop's "Reset Limit" button forces this flip (then it hunts a
+// fresh IP). Here we expose the same archive + restore, and auto-trigger
+// `archiveAuth` once per invocation when every probe round still comes back
+// `limit` — proof that the account is capped on every reachable IP.
+const AUTO_RESET_ENABLED = process.env.OPENCODE_INFINITE_AUTO_RESET === "1"
+const AUTH_FILE =
+  process.env.OPENCODE_INFINITE_AUTH_FILE ??
+  path.join(process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share"), "opencode", "auth.json")
+const BACKUP_DIR =
+  process.env.OPENCODE_INFINITE_BACKUP_DIR ??
+  path.join(process.env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "opencode", "backup", "auth")
+const KEEP_BACKUPS = Math.max(1, number("OPENCODE_INFINITE_KEEP_BACKUPS", 5))
 
 // --- limit classification ------------------------------------------------
 //
@@ -808,6 +835,76 @@ async function huntExit(): Promise<string | undefined> {
   return undefined
 }
 
+// --- archive / restore auth (desktop Reset Limit) ------------------------
+
+/**
+ * Port of `archive_auth` in `crates/infinite-core/src/engine/mod.rs`. Moves
+ * `auth.json` into a timestamped backup directory, verifies the copy byte-for-
+ * byte, then deletes the original and prunes all but the newest KEEP_BACKUPS
+ * backups. Returns true when something was archived, false when there was
+ * nothing to archive (already anonymous) or the move failed.
+ *
+ * Side-effect: next `opencode run` sees no credential → `opencode.ts` flips
+ * the provider to `apiKey: "public"` (anonymous free tier, IP-tied).
+ */
+export function archiveAuth(): boolean {
+  if (!existsSync(AUTH_FILE)) return false
+  const ts = String(Date.now())
+  const dir = path.join(BACKUP_DIR, ts)
+  try {
+    mkdirSync(dir, { recursive: true })
+    const copy = path.join(dir, "auth.json")
+    copyFileSync(AUTH_FILE, copy)
+    // Byte-for-byte verify, same as the Rust port: do not delete the original
+    // unless the copy is proven complete.
+    const a = readFileSync(AUTH_FILE)
+    const b = readFileSync(copy)
+    if (a.length !== b.length || a.compare(b) !== 0) {
+      note("auth.json backup mismatch; leaving original alone")
+      return false
+    }
+    unlinkSync(AUTH_FILE)
+    // Prune old backups, keep the newest KEEP_BACKUPS.
+    const entries = readdirSync(BACKUP_DIR).sort()
+    for (const old of entries.slice(0, Math.max(0, entries.length - KEEP_BACKUPS))) {
+      try {
+        rmSync(path.join(BACKUP_DIR, old), { recursive: true, force: true })
+      } catch {}
+    }
+    note(`auth.json archived to ${dir} — next run goes anonymous`)
+    return true
+  } catch (error) {
+    note(`archive failed: ${reason(error)}`)
+    return false
+  }
+}
+
+/**
+ * Port of `restore_session`. Restores the newest archived `auth.json` back
+ * into place, provided there is not already one there. Returns a short
+ * status message.
+ */
+export function restoreAuth(): { ok: boolean; message: string } {
+  if (existsSync(AUTH_FILE)) {
+    return { ok: false, message: "A session already exists; nothing restored." }
+  }
+  let entries: string[] = []
+  try {
+    entries = readdirSync(BACKUP_DIR).sort()
+  } catch {
+    return { ok: false, message: "No session backup found." }
+  }
+  const newest = entries.at(-1)
+  if (!newest) return { ok: false, message: "No session backup found." }
+  try {
+    mkdirSync(path.dirname(AUTH_FILE), { recursive: true })
+    copyFileSync(path.join(BACKUP_DIR, newest, "auth.json"), AUTH_FILE)
+    return { ok: true, message: `Session restored from ${newest}.` }
+  } catch (error) {
+    return { ok: false, message: `Restore failed: ${reason(error)}` }
+  }
+}
+
 async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   if (!havePool()) return original(input, init)
   // An explicit proxy on the call wins: plugin-provided fetches stay untouched.
@@ -818,6 +915,7 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
 
   let last: Response | undefined
   let lastError: unknown
+  let archivedThisCall = false
   const triedThisCall = new Set<string>()
   for (let attempt = 0; attempt < TRIES; attempt++) {
     const proxy = await acquire()
@@ -864,7 +962,29 @@ async function rotated(input: RequestInfo | URL, init?: RequestInit): Promise<Re
             }
           }
           // No exit confirmed — probably account-exhausted on every reachable
-          // IP. Fall through so the outer retry at least reports the limit.
+          // IP. This is the signal the desktop uses to offer "Reset Limit":
+          // archive auth.json so the next request goes anonymous (IP-tied
+          // free tier), then retry once more through a fresh exit.
+          if (AUTO_RESET_ENABLED && !archivedThisCall && archiveAuth()) {
+            archivedThisCall = true
+            const anonExit = await pickProxy()
+            if (anonExit) {
+              try {
+                const anon = await original(shot.url, {
+                  ...shot.init,
+                  proxy: { url: anonExit, respectNoProxy: false },
+                } as RequestInit)
+                const anonVerdict = await classifyResponse(anon)
+                if (anonVerdict !== "burn") return anon
+                burn(anonExit, "post-archive still burned")
+                last = anon
+              } catch (error) {
+                if (aborted(error)) throw error
+                lastError = error
+                burn(anonExit, reason(error))
+              }
+            }
+          }
         }
         continue
       }
@@ -894,5 +1014,18 @@ if (!globalThis.__opencodeProxyRotate) {
   // same behaviour as prepare_mode() in infinite-core.
   if (customList().length === 0) {
     void refillPool().catch(() => undefined)
+  }
+  // Manual "Reset Limit" / "Restore Session" entry points for the one-shot CLI.
+  // The desktop exposes these as IPC handlers behind the bottom-bar buttons;
+  // here they are two env flags because `opencode run` has no persistent UI.
+  //   OPENCODE_INFINITE_RESET_NOW=1 opencode run ...   → archive auth, go anon
+  //   OPENCODE_INFINITE_RESTORE_NOW=1 opencode run ... → restore newest backup
+  if (process.env.OPENCODE_INFINITE_RESET_NOW === "1") {
+    const archived = archiveAuth()
+    note(archived ? "reset-limit: auth archived, running anonymously" : "reset-limit: nothing to archive (already anonymous)")
+  }
+  if (process.env.OPENCODE_INFINITE_RESTORE_NOW === "1") {
+    const result = restoreAuth()
+    note(`restore: ${result.message}`)
   }
 }

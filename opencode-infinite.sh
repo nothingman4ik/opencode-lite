@@ -602,20 +602,23 @@ tor_check(){ # prints the Tor exit IP when the circuit works
 tor_rotate(){ tor_stop; port_wait "$TOR_SOCKS_PORT" down 5; tor_start && tor_check >/dev/null; }  # v0.3.3: wait for the old tor to leave, no fixed sleep
 
 # ---------------------------------------------------------------- egress: PROXY list
-proxy_pick(){ # the list is a URL or a local file, any format: every ip:port in it is a candidate
+proxy_pick(){ # the list is a URL or a local file, any format: every entry in it is a candidate
   local raw list p code tries=0
   if [ -f "$PROXY_LIST_URL" ]; then raw=$(cat "$PROXY_LIST_URL"); else raw=$(curl -s -m 20 "$PROXY_LIST_URL"); fi
   if [ "$PROXY_LIST_MIN_BYTES" -gt 0 ] && [ "$(printf '%s' "$raw" | wc -c)" -lt "$PROXY_LIST_MIN_BYTES" ]; then log 'proxy list smaller than PROXY_LIST_MIN_BYTES'; return 1; fi
-  list=$(printf '%s' "$raw" | grep -oE '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]{2,5}' | sort -u | shuf | head -n 200)
+  # v0.4.10: scheme://user:pass@ip:port is kept whole. Matching ip:port alone drops the
+  # credentials, every authenticated exit answers 407, and a healthy pool reads as dead.
+  list=$(printf '%s' "$raw" | grep -oE '(https?://)?([^[:space:]/:@]+:[^[:space:]/@]+@)?([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{2,5}' | sort -u | shuf | head -n 200)
   [ -n "$list" ] || { log 'proxy list empty'; return 1; }
   while IFS= read -r p; do
     tries=$(( tries + 1 )); [ "$tries" -gt "$PROXY_TRY_MAX" ] && break
-    curl -s -m "$PROXY_PROBE_TIMEOUT" -x "http://$p" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^ip=' || continue
+    case $p in *://*) ;; *) p="http://$p";; esac
+    curl -s -m "$PROXY_PROBE_TIMEOUT" -x "$p" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^ip=' || continue
     if [ "$PROXY_API_CHECK" = 1 ]; then
-      code=$(curl -s -o /dev/null -w '%{http_code}' -m "$PROXY_PROBE_TIMEOUT" -x "http://$p" "$PROXY_API_CHECK_URL")
+      code=$(curl -s -o /dev/null -w '%{http_code}' -m "$PROXY_PROBE_TIMEOUT" -x "$p" "$PROXY_API_CHECK_URL")
       [ "$code" = 000 ] && continue
     fi
-    PROXY_URL="http://$p"; return 0
+    PROXY_URL="$p"; return 0
   done <<< "$list"
   return 1
 }
